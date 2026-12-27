@@ -1,4 +1,6 @@
-# ------------------- Coat colour genes
+################################
+# ------------------------------ Coat colour genes
+################################
 
 mkdir COLOUR
 
@@ -201,3 +203,417 @@ for bed in "$BED_DIR"/*.cds.bed; do
     bcftools index -t "$OUT_DIR/${gene}_CDS.vcf.gz" || exit 1
 
 done
+
+################################
+# ------------------------------ VEP for functional annotation 
+################################
+
+cd /home/tensenl/DOGS/REF
+
+# Prepare your reference annotation
+
+gunzip Reference.gff.gz
+
+awk '/^##FASTA/{exit} !/^#/' Reference.gff \
+    | sort -k1,1 -k4,4n -k5,5n -t$'\t' \
+    | bgzip -c > Reference.gff.gz
+
+tabix -p gff Reference.gff.gz
+
+# Check your VCF before annotation
+
+cd /home/tensenl/DOGS/VCF
+
+# Check sample names
+bcftools query -l candidate_CDS.vcf.gz
+
+#rename
+bcftools reheader \
+    -s samples.txt \
+    -o candidate_renamed.vcf.gz \
+    candidate_CDS.vcf.gz
+
+# Check available genotype-level information
+bcftools view -h candidate_renamed.vcf.gz | grep '^##FORMAT'
+
+# Check variant types
+bcftools stats candidate_CDS.vcf.gz | grep '^SN'
+
+# retain only biallelic SNPs
+bcftools view \
+    -m2 -M2 -v snps \
+    -Oz -o candidate_CDS_SNPs.vcf.gz \
+    candidate_renamed.vcf.gz
+
+bcftools index -t candidate_CDS_SNPs.vcf.gz
+
+# Run VEP
+
+#!/bin/bash
+#SBATCH -J VEP
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH --partition=playground
+#SBATCH --cpus-per-task=5
+#SBATCH --mem=16G
+#SBATCH -o %j.out
+#SBATCH -e %j.err
+#SBATCH -t 4:00:00
+#SBATCH --mail-type=END,FAIL
+
+# Load environment
+source $HOME/.bashrc
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate vep
+
+vep --input_file candidate_CDS_SNPs.vcf.gz \
+    --output_file candidate_CDS_annotated.vcf \
+    --format vcf \
+    --vcf \
+    --offline \
+    --gff /home/tensenl/DOGS/REF/Reference.gff.gz \
+    --fasta /home/tensenl/DOGS/REF/Reference.fna \
+    --symbol \
+    --protein \
+    --biotype \
+    --check_ref \
+    --fork 4 \
+    --force_overwrite
+
+# Compress and index the annotated VCF:
+
+bgzip -c candidate_CDS_annotated.vcf \
+    > candidate_CDS_annotated.vcf.gz
+
+bcftools index -t candidate_CDS_annotated.vcf.gz
+
+grep -vc '^#' candidate_CDS_annotated.vcf
+
+# 375
+
+# Examine the functional consequences
+bcftools +split-vep candidate_CDS_annotated.vcf.gz \
+    -d -f '%Consequence\n' | \
+    sort | uniq -c | sort -nr
+
+#RESULTS
+    283 synonymous_variant
+    269 missense_variant
+     70 downstream_gene_variant
+     18 upstream_gene_variant
+     14 stop_gained
+     14 intron_variant
+      8 missense_variant&splice_region_variant
+      6 splice_region_variant&synonymous_variant
+
+# This lists the available annotation fields. You can then extract them:
+bcftools +split-vep candidate_CDS_annotated.vcf.gz \
+    -d \
+    -f '%CHROM\t%POS\t%REF\t%ALT\t%SYMBOL\t%Gene\t%Feature\t%Consequence\t%IMPACT\t%Protein_position\t%Amino_acids\n' \
+    > candidate_annotations.tsv
+
+
+# 1. Extract everything you need from VEP
+
+bcftools +split-vep candidate_CDS_annotated.vcf.gz \
+    -d \
+    -f '%CHROM\t%POS\t%REF\t%ALT\t%SYMBOL\t%Feature\t%Consequence\t%IMPACT\t%CDS_position\t%Protein_position\t%Amino_acids\t%HGVSc\t%HGVSp[\t%GT]\n' \
+    > pigmentation_variants.tsv
+
+bcftools query -l candidate_CDS_annotated.vcf.gz \
+    > samples.txt
+
+
+# 2. Import into R
+
+scp brain:/home/tensenl/DOGS/VCF/pigmentation_variants.tsv \
+~/Wilddogs
+scp brain:/home/tensenl/DOGS/VCF/samples.txt \
+~/Wilddogs
+
+
+library(tidyverse)
+
+samples <- readLines("samples.txt")
+
+v <- read.delim(
+    "pigmentation_variants.tsv",
+    header = FALSE,
+    stringsAsFactors = FALSE,
+    colClasses = "character",
+    na.strings = "."
+)
+
+names(v) <- c(
+    "CHROM", "POS", "REF", "ALT",
+    "SYMBOL", "Feature", "Consequence", "IMPACT",
+    "CDS_position", "Protein_position",
+    "Amino_acids", "HGVSc", "HGVSp",
+    samples
+)
+
+head(v)
+
+write.csv(v, "Pigmentation_variants.csv", row.names = FALSE)
+
+# Step 3. Examine the protein-altering variants
+
+functional <- v %>%
+    filter(IMPACT %in% c("HIGH", "MODERATE"))
+
+View(functional)
+
+write.csv(functional, "Function_variants.csv", row.names = FALSE)
+
+# Or specifically missense mutations:
+
+missense <- v %>%
+    filter(grepl("missense_variant", Consequence))
+
+View(missense)
+
+write.csv(missense, "Missense_variants.csv", row.names = FALSE)
+
+# Step 4. Convert genotype codes into actual nucleotides
+
+# Rather than displaying 0/0, 0/1 and 1/1, convert them into actual nucleotide genotypes, as in your bat figure.
+
+nucleotide_matrix <- functional %>%
+    filter(
+        nchar(REF) == 1,
+        nchar(ALT) == 1
+    ) %>%
+    mutate(
+        across(
+            all_of(samples),
+            ~ case_when(
+                .x %in% c("0/0", "0|0") ~
+                    paste(REF, REF, sep = "/"),
+
+                .x %in% c("0/1", "1/0", "0|1", "1|0") ~
+                    paste(REF, ALT, sep = "/"),
+
+                .x %in% c("1/1", "1|1") ~
+                    paste(ALT, ALT, sep = "/"),
+
+                TRUE ~ "?"
+            )
+        )
+    ) %>%
+    select(
+        SYMBOL, CDS_position, Protein_position,
+        Amino_acids, Consequence, Feature,
+        all_of(samples)
+    ) %>%
+    distinct()
+
+View(nucleotide_matrix)
+
+write.csv(
+    nucleotide_matrix,
+    "Pigmentation_nucleotide_matrix.csv",
+    row.names = FALSE
+)
+
+#------------ Plotting
+
+# Exclude outgroups
+wilddogs <- setdiff(samples, c("Dhole", "Wolf"))
+
+# Remove duplicate transcript annotations
+snps <- functional %>%
+    mutate(
+        Class = case_when(
+            grepl("stop_gained", Consequence) ~ "Stop gained",
+            grepl("missense_variant", Consequence) ~ "Missense",
+            TRUE ~ NA_character_
+        )
+    ) %>%
+    filter(!is.na(Class)) %>%
+    distinct(
+        CHROM, POS, REF, ALT, SYMBOL,
+        .keep_all = TRUE
+    )
+
+nrow(snps)
+table(snps$Class)
+
+# Establish a consistent gene order
+gene_order <- snps %>%
+    count(SYMBOL) %>%
+    arrange(n, desc(SYMBOL)) %>%
+    pull(SYMBOL)
+
+gene_summary <- snps %>%
+    count(SYMBOL, Class) %>%
+    mutate(
+        SYMBOL = factor(SYMBOL, levels = gene_order),
+        Class = factor(
+            Class,
+            levels = c("Missense", "Stop gained")
+        )
+    )
+
+# plot Panel A
+
+# Establish a consistent gene order
+gene_order <- snps %>%
+    count(SYMBOL) %>%
+    arrange(n, desc(SYMBOL)) %>%
+    pull(SYMBOL)
+
+gene_summary <- snps %>%
+    count(SYMBOL, Class) %>%
+    mutate(
+        SYMBOL = factor(SYMBOL, levels = gene_order),
+        Class = factor(
+            Class,
+            levels = c("Missense", "Stop gained")
+        )
+    )
+
+p1 <- ggplot(
+    gene_summary,
+    aes(x = n, y = SYMBOL, fill = Class)
+) +
+    geom_col(
+        width = 0.72,
+        position = position_stack(reverse = TRUE)
+    ) +
+    scale_fill_manual(
+        values = c(
+            "Missense" = "#438C91",
+            "Stop gained" = "#CB7845"
+        )
+    ) +
+    scale_x_continuous(
+        breaks = seq(0, 40, 10),
+        limits = c(0, 40),
+        expand = expansion(mult = c(0, 0.02))
+    ) +
+    labs(
+        x = "Number of SNPs",
+        y = NULL,
+        fill = NULL,
+        title = "Functional consequences"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+        axis.text.y = element_text(
+            face = "italic", colour = "black"
+        ),
+        legend.position = "top",
+        plot.title = element_text(face = "bold")
+    )
+
+p1
+
+# plot Panel B
+
+gt_alt_count <- function(gt) {
+    case_when(
+        gt %in% c("0/0", "0|0") ~ 0,
+        gt %in% c("0/1", "1/0", "0|1", "1|0") ~ 1,
+        gt %in% c("1/1", "1|1") ~ 2,
+        TRUE ~ NA_real_
+    )
+}
+
+variation <- snps %>%
+    pivot_longer(
+        cols = all_of(wilddogs),
+        names_to = "Sample",
+        values_to = "GT"
+    ) %>%
+    mutate(ALT_count = gt_alt_count(GT)) %>%
+    group_by(CHROM, POS, REF, ALT, SYMBOL, Class) %>%
+    summarise(
+        N_called = sum(!is.na(ALT_count)),
+        ALT_alleles = sum(ALT_count, na.rm = TRUE),
+        REF_alleles = 2 * N_called - ALT_alleles,
+        .groups = "drop"
+    ) %>%
+    mutate(
+        Status = case_when(
+            N_called == 0 ~ "No calls",
+            ALT_alleles == 0 ~ "Monomorphic",
+            REF_alleles == 0 ~ "Monomorphic",
+            TRUE ~ "Polymorphic"
+        )
+    )
+
+table(variation$Status)
+
+# plot
+
+variation_summary <- variation %>%
+    count(SYMBOL, Status) %>%
+    mutate(
+        SYMBOL = factor(SYMBOL, levels = gene_order),
+        Status = factor(
+            Status,
+            levels = c(
+                "Polymorphic", "Monomorphic", "No calls"
+            )
+        )
+    )
+
+p2 <- ggplot(
+    variation_summary,
+    aes(x = n, y = SYMBOL, fill = Status)
+) +
+    geom_col(
+        width = 0.72,
+        position = position_stack(reverse = TRUE)
+    ) +
+    scale_fill_manual(
+        values = c(
+            "Polymorphic" = "#438C91",
+            "Monomorphic" = "#BFC5C9",
+            "No calls" = "#EEEEEE"
+        )
+    ) +
+    scale_x_continuous(
+        breaks = seq(0, 40, 10),
+        limits = c(0, 40),
+        expand = expansion(mult = c(0, 0.02))
+    ) +
+    labs(
+        x = "Number of SNPs",
+        y = NULL,
+        fill = NULL,
+        title = "Variation among wild dogs"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        legend.position = "top",
+        plot.title = element_text(face = "bold")
+    ) + theme(
+    axis.text.y = element_text(size = 11, colour = "black"),
+    axis.ticks.y = element_line()
+  )
+
+p2
+
+# Supplementary table
+
+summary_table <- variation %>%
+    group_by(SYMBOL) %>%
+    summarise(
+        Missense = sum(Class == "Missense"),
+        Stop_gained = sum(Class == "Stop gained"),
+        Total = n(),
+        Polymorphic = sum(Status == "Polymorphic"),
+        Monomorphic = sum(Status == "Monomorphic"),
+        No_calls = sum(Status == "No calls"),
+        .groups = "drop"
+    ) %>%
+    arrange(desc(Total))
+
+write.csv(
+    summary_table,
+    "Pigmentation_gene_summary.csv",
+    row.names = FALSE
+)

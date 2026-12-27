@@ -1,0 +1,296 @@
+################################
+# ------------------------------ gene fastas
+################################
+
+# Extract each gene from every individual
+
+# 1. Prepare your VCF
+
+# For a genome-wide tree, I would avoid a high MAF threshold, particularly because you have included outgroups.
+
+#  exclude Somalia 
+
+bcftools view \
+    -s ^Somalia \
+    -m2 -M2 \
+    -v snps \
+    -Oz \
+    -o Wilddogs_phylogeny.vcf.gz \
+    Wilddogs_functional.vcf.gz
+
+bcftools index -t Wilddogs_phylogeny.vcf.gz
+
+# 2. Create a working directory
+
+# On Brain:
+cd /home/tensenl/DOGS
+
+mkdir -p PHYLO/{BED,VCF,FASTA,TREES,LOGS}
+
+cd PHYLO
+
+# Load environment
+source $HOME/.bashrc
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate base
+
+# Load environment
+module load vcftools/0.1.16 
+module load bcftools/1.15
+module load samtools/1.12
+module load bcftools/1.15
+module load bedtools/2.30.0
+
+iqtree --version
+
+IQ-TREE version 3.1.3
+
+# 3. Prepare the reference genome
+
+# You need a genome file containing the chromosome/scaffold names and lengths
+
+REF="/home/tensenl/DOGS/REF/Reference.fna"
+
+samtools faidx "$REF"
+
+cut -f1,2 "${REF}.fai" > BED/genome.txt
+
+# Check:
+head BED/genome.txt
+
+# This file will be used to generate your random genomic regions.
+
+# 4. Extract the 11 pigmentation gene regions
+
+# These are your candidate genes:
+cat > BED/genes.txt <<'EOF'
+ASIP
+MC1R
+MITF
+MLPH
+PMEL
+MYO5A
+HPS6
+TYR
+TYRP1
+SLC45A2
+CORIN
+EOF
+
+# Locate your GFF file:
+ls /home/tensenl/DOGS/REF/
+
+# Then inspect the annotation structure:
+awk -F '\t' '$3=="gene"' Reference.gff | head -n 5
+
+# The resulting file should be called:
+BED/candidate_genes.bed
+
+# 5. Generate 1,000 random intergenic loci
+
+# First, extract all annotated gene coordinates from your GFF file:
+
+mkdir -p BED
+
+awk 'BEGIN{FS=OFS="\t"}
+     $3=="gene" {print $1,$4-1,$5}' \
+     Reference.gff > BED/all_genes.bed
+
+# Sort and merge overlapping gene regions:
+bedtools sort -i BED/all_genes.bed | \
+bedtools merge -i - > BED/all_genes_merged.bed
+
+# Generate an initial set of 1,000 random 10 kb regions:
+bedtools random \
+    -l 10000 \
+    -n 1000 \
+    -g BED/genome.txt \
+    -seed 42 | \
+cut -f1-3 > BED/random_initial.bed
+
+# Then redistribute these regions while excluding annotated genes and preventing overlap between random loci:
+bedtools shuffle \
+    -i BED/random_initial.bed \
+    -g BED/genome.txt \
+    -excl BED/all_genes_merged.bed \
+    -noOverlapping \
+    -seed 42 | \
+awk 'BEGIN{OFS="\t"}
+     {print $1,$2,$3,"Locus_"NR}' \
+    > BED/random_1000.bed
+
+# Check the output:
+wc -l BED/random_1000.bed
+
+head BED/random_1000.bed
+
+# Verify that no random regions overlap annotated genes:
+bedtools intersect \
+    -a BED/random_1000.bed \
+    -b BED/all_genes_merged.bed \
+    -u | wc -l
+
+# 6. The most important part: sequence reconstruction
+
+# calculate absolute sequence divergence
+
+find /home/tensenl/DOGS/BAM/ \
+    -maxdepth 1 \
+    -name "*_sort.bam" \
+    -type f | sort > bamlist.txt
+
+
+#!/bin/bash
+#SBATCH -J alloci
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH --partition=batch
+#SBATCH --cpus-per-task=5
+#SBATCH --mem=16G
+#SBATCH -o %j.out
+#SBATCH -e %j.err
+#SBATCH -t 48:00:00
+#SBATCH --mail-type=END,FAIL
+
+module load samtools/1.12
+module load bcftools/1.15
+
+REF="/home/tensenl/DOGS/REF/Reference.fna"
+BED="/home/tensenl/DOGS/REF/BED/random_1000.bed"
+OUT="/home/tensenl/DOGS/PHYLO"
+
+cd "$OUT"
+
+echo "Started: $(date)"
+
+# Check input files
+test -s "$REF"
+test -s "${REF}.fai"
+test -s "$BED"
+test -s bamlist.txt
+
+# Check BAM integrity
+while read -r BAM; do
+    samtools quickcheck -v "$BAM"
+done < bamlist.txt
+
+# Targeted genotype calling, retaining invariant sites
+bcftools mpileup \
+    -f "$REF" \
+    -R "$BED" \
+    -b bamlist.txt \
+    -q 30 \
+    -Q 20 \
+    -d 500 \
+    -a FORMAT/DP,FORMAT/AD \
+    -Ou \
+    | bcftools call \
+        -m \
+        -f GQ \
+        --threads 7 \
+        -Oz \
+        -o Intergenic_allsites.vcf.gz
+
+# sort the 1000 genes
+module load bcftools/1.15
+
+bcftools sort \
+    -m 4G \
+    -Oz \
+    -o Intergenic_allsites_sorted.vcf.gz \
+    Intergenic_allsites.vcf.gz
+
+bcftools index -t Intergenic_allsites_sorted.vcf.gz
+
+# reconstruct the complete pigmentation gene sequences
+
+conda create -n reconstruction \
+    -c conda-forge \
+    -c bioconda \
+    --strict-channel-priority \
+    python=3.11 pysam -y
+
+conda activate reconstruction
+
+# nano reconstruct_sequences.py
+
+source $HOME/.bashrc
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate reconstruction
+
+python reconstruct_sequences.py \
+    --vcf Intergenic_colour.vcf.gz \
+    --bed /home/tensenl/DOGS/REF/BED/candidate_genes.bed \
+    --out Colour
+
+python reconstruct_sequences.py \
+    --vcf Intergenic_allsites_sorted.vcf.gz \
+    --bed /home/tensenl/DOGS/REF/BED/random_1000.bed \
+    --out Random
+
+#-------------------------------- Run IQTREE
+
+# list all loci
+ls *.fasta > file_list.txt
+
+# run ModelFinder on the sample (GNU parallel)
+cd /home/tensenl/DOGS/PHYLO/Random_loci
+
+parallel -j 1 '
+    iqtree3 \
+        -s {} \
+        -st DNA \
+        -m MFP \
+        -merit AIC \
+        -B 1000 \
+        -T 1 \
+        -pre sample_{/.}
+' :::: file_list.txt
+
+# Astral species trees
+
+cd /home/tensenl/DOGS/PHYLO/Random_loci
+
+cat *.treefile > Random_trees.tre
+
+# Clean sample names
+
+sed -e 's|/home/tensenl/DOGS/BAM/||g' \
+    -e 's/_sort\.bam//g' \
+    -e 's/Kenya1:/Kenya01:/g' \
+    -e 's/Kenya2:/Kenya02:/g' \
+    Random_trees.tre > Random_new.tre
+
+# Check number of input trees and base pairs and summary
+grep -o ';' Random_new.tre | wc -l
+
+for TREE in *.treefile
+do
+    REPORT="${TREE%.treefile}.iqtree"
+
+    echo "========== $REPORT =========="
+    grep -Ei 'Number of (sequences|sites|constant sites|invariant sites|parsimony informative sites|singleton sites|distinct site patterns)' "$REPORT"
+done
+
+printf "Gene\tSamples\tAlignment_bp\n" > Random_alignment_summary.tsv
+
+column -t Random_alignment_summary.tsv
+
+awk 'NR > 1 {sum += $3}
+END {print "Total alignment length:", sum, "bp"}' \
+Random_alignment_summary.tsv
+
+# Run ASTRAL
+java -jar /home/tensenl/miniconda3/share/astral-tree-5.7.8-1/astral.5.7.8.jar \
+    -i Random_new.tre \
+    -o Astral_random_final.tree \
+    2> Astral_colour.log
+
+# NewRun ASTRAL
+java -jar /home/tensenl/miniconda3/share/astral-tree-5.7.8-1/astral.5.7.8.jar \
+    -i Colour_v2_renamed.tree \
+    -o Colour_v2_ASTRAL.tre \
+    2> Colour_v2_ASTRAL.log
+
+
+

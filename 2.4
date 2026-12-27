@@ -108,7 +108,10 @@ scp brain:/home/tensenl/DOGS/ROH/Heterozygote_QC.tsv \
 
 #-------------
 
+# PIXY plotting
+
 # Import all pixy results
+# Download the nine output files from your PIXY/results/ directory into your RStudio working directory.
 
 library(tidyverse)
 
@@ -134,3 +137,612 @@ genes <- read.delim(
 )
 
 head(genes)
+
+
+# 1. Assign gene names to the FST result
+
+library(tidyverse)
+
+genes <- read.delim(
+  "candidate_genes.bed",
+  header = FALSE
+)
+
+colnames(genes)[1:4] <- c(
+  "chromosome", "start", "end", "Gene"
+)
+
+# Convert BED start to 1-based coordinates
+genes <- genes %>%
+  mutate(
+    window_pos_1 = start + 1,
+    window_pos_2 = end
+  )
+
+colour_fst <- colour_fst %>%
+  left_join(
+    genes %>%
+      select(chromosome, window_pos_1,
+             window_pos_2, Gene),
+    by = c("chromosome",
+           "window_pos_1",
+           "window_pos_2")
+  )
+
+table(colour_fst$Gene, useNA = "always")
+
+
+----------------
+---------------- Fst
+----------------
+
+# 1 Importat BED file
+
+library(tidyverse)
+
+genes <- read.delim(
+  "candidate_genes.bed",
+  header = FALSE,
+  stringsAsFactors = FALSE
+)
+
+genes <- genes[, 1:4]
+
+colnames(genes) <- c(
+  "chromosome", "start", "end", "Gene"
+)
+
+head(genes)
+
+# 2. Assign gene names to the windows
+
+colour10_fst <- colour10_fst %>% select(-any_of(c("Gene", "start", "end"))) %>%
+  left_join(
+    genes,
+    by = join_by(
+      chromosome,
+      window_pos_1 > start,
+      window_pos_2 <= end
+    ),
+    relationship = "many-to-one"
+  )
+
+table(colour10_fst$Gene, useNA = "always")
+
+# 3. Verify the assignment
+
+stopifnot(
+  nrow(colour10_fst) == 780,
+  !anyNA(colour10_fst$Gene)
+)
+
+# 4. Prepare both datasets
+
+library(tidyverse)
+
+# Random intergenic windows
+
+random_kenya <- random_fst %>%
+  filter(pop1 == "Kenya" | pop2 == "Kenya") %>%
+  mutate(
+    Comparison = if_else(pop1 == "Kenya", pop2, pop1)
+  ) %>%
+  filter(
+    Comparison != "Hwange",
+    is.finite(avg_hudson_fst)
+  )
+
+# Pigmentation gene windows
+
+colour10_kenya <- colour10_fst %>%
+  filter(pop1 == "Kenya" | pop2 == "Kenya") %>%
+  mutate(
+    Comparison = if_else(pop1 == "Kenya", pop2, pop1),
+    Highlight = if_else(
+      Gene == "CORIN", "CORIN", "Other genes"
+    )
+  ) %>%
+  filter(
+    Comparison != "Hwange",
+    is.finite(avg_hudson_fst),
+    !is.na(Gene)
+  )
+
+# 5. Calculate background 
+
+thresholds <- random_kenya %>%
+  group_by(Comparison) %>%
+  summarise(
+    N_windows = n(),
+    Mean = mean(avg_hudson_fst),
+    Median = median(avg_hudson_fst),
+    Q95 = quantile(avg_hudson_fst, 0.95),
+    Q975 = quantile(avg_hudson_fst, 0.975),
+    Q99 = quantile(avg_hudson_fst, 0.99),
+    .groups = "drop"
+  )
+
+thresholds
+
+# 6. Generate the plot
+
+p3 <- ggplot() +
+
+  geom_boxplot(
+    data = random_kenya,
+    aes(x = "Background",
+        y = avg_hudson_fst),
+    fill = "grey80",
+    outlier.alpha = 0.15,
+    width = 0.6
+  ) +
+
+  geom_hline(
+    data = thresholds,
+    aes(yintercept = Q975),
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+
+  geom_hline(
+    data = thresholds,
+    aes(yintercept = Q99),
+    linetype = "dotted",
+    colour = "grey40"
+  ) +
+
+  geom_point(
+    data = colour10_kenya,
+    aes(x = Gene,
+        y = avg_hudson_fst,
+        colour = Highlight),
+    position = position_jitter(
+      width = 0.15,
+      height = 0,
+      seed = 42
+    ),
+    size = 2.5,
+    alpha = 0.8
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "CORIN" = "#CC6677",
+      "Other genes" = "#4477AA"
+    )
+  ) +
+
+  scale_x_discrete(
+    limits = c(
+      "Background",
+      sort(unique(colour10_kenya$Gene))
+    )
+  ) +
+
+  facet_wrap(~Comparison, ncol = 1) +
+
+  labs(
+    x = NULL,
+    y = expression("Hudson's " * F[ST])
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold")
+  )
+
+p3
+
+# 4. Save the figure
+
+ggsave(
+  "Pigmentation_FST_10kb.png",
+  plot = p3,
+  width = 10,
+  height = 9,
+  dpi = 600
+)
+
+----------------
+---------------- dXY
+----------------
+
+# reload
+
+library(tidyverse)
+
+random_dxy <- read.delim("Random_dxy.txt")
+colour10_dxy <- read.delim("Colour_10kb_dxy.txt")
+
+names(random_dxy)
+names(colour10_dxy)
+
+unique(c(random_dxy$pop1, random_dxy$pop2))
+unique(c(colour10_dxy$pop1, colour10_dxy$pop2))
+
+# Assign genes names
+genes <- read.delim(
+  "candidate_genes.bed",
+  header = FALSE
+)
+
+genes <- genes[, 1:4]
+
+colnames(genes) <- c(
+  "chromosome", "start", "end", "Gene"
+)
+
+colour10_dxy <- colour10_dxy %>% select(-any_of(c("Gene", "start", "end"))) %>%
+  left_join(
+    genes,
+    by = join_by(
+      chromosome,
+      window_pos_1 > start,
+      window_pos_2 <= end
+    ),
+    relationship = "many-to-one"
+  )
+
+stopifnot(!anyNA(colour10_dxy$Gene))
+
+# Recreate Kenya
+
+comparison_order <- c(
+  "Kruger",
+  "Limpopo",
+  "Metapopulation"
+)
+
+random_dxy_kenya <- random_dxy %>%
+  mutate(
+    pop1 = trimws(pop1),
+    pop2 = trimws(pop2)
+  ) %>%
+  filter(pop1 == "Kenya" | pop2 == "Kenya") %>%
+  mutate(
+    Comparison = if_else(pop1 == "Kenya", pop2, pop1)
+  ) %>%
+  filter(
+    Comparison %in% comparison_order,
+    is.finite(avg_dxy)
+  ) %>%
+  mutate(
+    Comparison = factor(
+      Comparison,
+      levels = comparison_order
+    )
+  )
+
+colour10_dxy_kenya <- colour10_dxy %>%
+  mutate(
+    pop1 = trimws(pop1),
+    pop2 = trimws(pop2)
+  ) %>%
+  filter(pop1 == "Kenya" | pop2 == "Kenya") %>%
+  mutate(
+    Comparison = if_else(pop1 == "Kenya", pop2, pop1),
+    Highlight = if_else(
+      Gene == "CORIN", "CORIN", "Other genes"
+    )
+  ) %>%
+  filter(
+    Comparison %in% comparison_order,
+    is.finite(avg_dxy)
+  ) %>%
+  mutate(
+    Comparison = factor(
+      Comparison,
+      levels = comparison_order
+    )
+  )
+
+table(random_dxy_kenya$Comparison)
+table(colour10_dxy_kenya$Comparison)
+
+# Assign gene names using the same coordinate-based approach that worked for FST.
+
+p4 <- ggplot() +
+
+  geom_boxplot(
+    data = random_dxy_kenya,
+    aes(x = "Background",
+        y = avg_dxy),
+    fill = "grey80",
+    outlier.alpha = 0.15,
+    width = 0.6
+  ) +
+
+  geom_hline(
+    data = thresholds_dxy,
+    aes(yintercept = Q975),
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+
+  geom_hline(
+    data = thresholds_dxy,
+    aes(yintercept = Q99),
+    linetype = "dotted",
+    colour = "grey40"
+  ) +
+
+  geom_point(
+    data = colour10_dxy_kenya,
+    aes(x = Gene,
+        y = avg_dxy,
+        colour = Highlight),
+    position = position_jitter(
+      width = 0.15,
+      height = 0,
+      seed = 42
+    ),
+    size = 2.5,
+    alpha = 0.8
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "CORIN" = "#CC6677",
+      "Other genes" = "#4477AA"
+    )
+  ) +
+
+  scale_x_discrete(
+    limits = c(
+      "Background",
+      sort(unique(colour10_kenya$Gene))
+    )
+  ) +
+
+  facet_wrap(~Comparison, ncol = 1) +
+
+  labs(
+    x = NULL,
+    y = expression(d[XY])
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold")
+  )
+
+p4
+
+
+----------------
+---------------- π
+----------------
+
+# 1. Prepare nucleotide diversity (π)
+
+colour10_pi <- colour10_pi %>% select(-any_of(c("Gene", "start", "end"))) %>%
+  left_join(
+    genes,
+    by = join_by(
+      chromosome,
+      window_pos_1 > start,
+      window_pos_2 <= end
+    ),
+    relationship = "many-to-one"
+  )
+
+stopifnot(!anyNA(colour10_pi$Gene))
+
+# 2. Prepare both datasets:
+
+pop_order <- c(
+  "Kenya",
+  "Kruger",
+  "Limpopo",
+  "Metapopulation"
+)
+
+random_pi_plot <- random_pi %>%
+  filter(
+    pop %in% pop_order,
+    is.finite(avg_pi)
+  ) %>%
+  mutate(
+    Population = factor(pop, levels = pop_order)
+  )
+
+colour10_pi_plot <- colour10_pi %>%
+  filter(
+    pop %in% pop_order,
+    is.finite(avg_pi)
+  ) %>%
+  mutate(
+    Population = factor(pop, levels = pop_order),
+    Highlight = if_else(
+      Gene == "CORIN", "CORIN", "Other genes"
+    )
+  )
+
+# 3. Calculate π background thresholds
+
+thresholds_pi <- random_pi_plot %>%
+  group_by(Population) %>%
+  summarise(
+    N_windows = n(),
+    Mean = mean(avg_pi),
+    Median = median(avg_pi),
+    Q05 = quantile(avg_pi, 0.05),
+    Q025 = quantile(avg_pi, 0.025),
+    Q01 = quantile(avg_pi, 0.01),
+    .groups = "drop"
+  )
+
+thresholds_pi
+
+# 4. Plot nucleotide diversity (π)
+
+p5 <- ggplot() +
+
+  geom_boxplot(
+    data = random_pi_plot,
+    aes(x = "Background", y = avg_pi),
+    fill = "grey80",
+    outlier.alpha = 0.15,
+    width = 0.6
+  ) +
+
+  geom_hline(
+    data = thresholds_pi,
+    aes(yintercept = Q025),
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+
+  geom_hline(
+    data = thresholds_pi,
+    aes(yintercept = Q01),
+    linetype = "dotted",
+    colour = "grey40"
+  ) +
+
+  geom_point(
+    data = colour10_pi_plot,
+    aes(x = Gene,
+        y = avg_pi,
+        colour = Highlight),
+    position = position_jitter(
+      width = 0.15,
+      height = 0,
+      seed = 42
+    ),
+    size = 2.5,
+    alpha = 0.8
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "CORIN" = "#CC6677",
+      "Other genes" = "#4477AA"
+    )
+  ) +
+
+  scale_x_discrete(
+    limits = c(
+      "Background",
+      sort(unique(colour10_kenya$Gene))
+    )
+  ) +
+
+  facet_wrap(~Population, ncol = 1) +
+
+  labs(
+    x = NULL,
+    y = expression(pi)
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold")
+  )
+
+p5
+
+
+----------------
+---------------- π
+----------------
+
+#--------------- Clean
+
+library(patchwork)
+
+publication_theme <- theme(
+
+  # Remove labels
+  axis.title = element_blank(),
+  axis.text = element_blank(),
+  strip.text = element_blank(),
+  plot.title = element_blank(),
+
+  # Retain axes and tick marks
+  axis.line = element_line(
+    colour = "black",
+    linewidth = 0.4
+  ),
+
+  axis.ticks = element_line(
+    colour = "black",
+    linewidth = 0.4
+  ),
+
+  axis.ticks.length = unit(1.5, "mm"),
+
+  # White background
+  panel.background = element_rect(
+    fill = "white",
+    colour = NA
+  ),
+
+  plot.background = element_rect(
+    fill = "white",
+    colour = NA
+  ),
+
+  strip.background = element_blank(),
+
+  # Spacing between populations
+  panel.spacing.y = unit(4, "mm"),
+
+  legend.position = "none",
+
+  plot.margin = margin(5, 5, 5, 5)
+)
+
+p3_clean <- p3 + publication_theme
+p4_clean <- p4 + publication_theme
+p5_clean <- p5 + publication_theme
+
+# 5. Save
+
+ggsave(
+  "Pigmentation_dXY_10kb.png",
+  p4, width = 10, height = 9
+)
+
+ggsave(
+  "Pigmentation_pi_10kb.png",
+  p5, width = 10, height = 12
+)
+
+# Save both publication figures
+
+Figure4 <- (p3 | p4 | p5) +
+  plot_layout(widths = c(1, 1, 1))
+
+Figure4
+
+ggsave(
+  "Figure4.png",
+  plot = Figure4,
+  width = 18,
+  height = 6.5,
+  units = "cm",
+  dpi = 1200,
+  bg = "white"
+)

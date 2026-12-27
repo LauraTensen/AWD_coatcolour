@@ -1,0 +1,224 @@
+
+#--------------------------------- Samples
+
+# Origin                          # Individuals
+Kruger National Park              10
+South African private reserves    10
+Southern Zimbabwe                 10
+Campana et al. — Kenya            1
+Campana et al. — South Africa     1
+Armstrong et al. — Hwange         1
+Gopalakrishnan et al. — Kenya     1
+Gopalakrishnan et al. — Somalia   1
+
+# Reference genome
+
+wget -c \
+"https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/040/955/705/GCA_040955705.1_LycPic1.final.hap2/GCA_040955705.1_LycPic1.final.hap2_genomic.gff.gz"
+
+wget -c \
+"https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/040/955/705/GCA_040955705.1_LycPic1.final.hap2/GCA_040955705.1_LycPic1.final.hap2_genomic.fna.gz"
+
+module load bwa/0.7.17
+module load samtools/1.12
+
+bwa index Reference.fna
+samtools faidx Reference.fna
+
+#---------------------------------- Clipping
+
+module load fastp 
+
+fastp \
+    -i Kenya2_1.fastq.gz \
+    -I Kenya2_2.fastq.gz \
+    -o Kenya2_1.clipped.fq.gz \
+    -O Kenya2_2.clipped.fq.gz \
+    --detect_adapter_for_pe \
+    -l 50 \
+    -w 4 \
+    -h Kenya2_fastp.html \
+    -j Kenya2_fastp.json
+
+fastp \
+    -i Zimbabwe_1.fastq.gz \
+    -I Zimbabwe_2.fastq.gz \
+    -o Zimbabwe_1.clipped.fq.gz \
+    -O Zimbabwe_2.clipped.fq.gz \
+    --detect_adapter_for_pe \
+    -l 50 \
+    -w 4 \
+    -h Zimbabwe_fastp.html \
+    -j Zimbabwe_fastp.json
+
+#---------------------------------- Mapping
+
+REF="/home/tensenl/DOGS/REF/Reference.fna"
+
+# --------------- Kenya1 & Somalia
+
+module load bwa/0.7.17
+module load samtools/1.12
+
+REF="/home/tensenl/DOGS/REF/Reference.fna"
+
+for sample in Kenya1; do
+
+    echo "Mapping $sample"
+
+    bwa mem -t 4 \
+        -R "@RG\tID:${sample}\tSM:${sample}\tPL:ILLUMINA" \
+        "$REF" \
+        "${sample}.clipped.fq.gz" \
+        | samtools sort -@ 4 -o "${sample}_sort.bam"
+
+    samtools quickcheck -v "${sample}_sort.bam"
+    samtools index "${sample}_sort.bam"
+
+done
+
+
+# --------------- Kenya2 & Zimbabwe & Dhole
+
+module load bwa/0.7.17
+module load samtools/1.12
+
+set -e
+set -o pipefail
+
+REF="/home/tensenl/DOGS/REF/Reference.fna"
+DIR="/home/tensenl/DOGS/CLIPPED"
+
+sample=Kenya2
+
+bwa mem -t 4 \
+    -R "@RG\tID:${sample}\tSM:${sample}\tPL:ILLUMINA" \
+    "$REF" \
+    "$DIR/${sample}_1.trimmed.fastq.gz" \
+    "$DIR/${sample}_2.trimmed.fastq.gz" \
+    | samtools sort -@ 4 -o "${sample}_sort.bam"
+
+samtools index "${sample}_sort.bam"
+
+REF="/home/tensenl/DOGS/REF/Reference.fna"
+DIR="/home/tensenl/DOGS/CLIPPED"
+
+sample=Dhole
+
+bwa mem -t 4 \
+    -R "@RG\tID:${sample}\tSM:${sample}\tPL:ILLUMINA" \
+    "$REF" \
+    "$DIR/${sample}_1.clipped.fq.gz" \
+    "$DIR/${sample}_2.clipped.fq.gz" \
+    | samtools sort -@ 4 -o "${sample}_sort.bam"
+
+samtools index "${sample}_sort.bam"
+
+
+################################
+# ------------------------------- Variant calling
+################################
+
+# per chromosome
+
+#!/bin/bash
+#SBATCH -J VARCALL
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH --partition=snowball
+#SBATCH --array=1-76%3
+#SBATCH -o VCF.out
+#SBATCH -e VCF.err
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=16G
+#SBATCH -t 72:00:00
+#SBATCH --mail-type=END,FAIL
+
+set -euo pipefail
+
+module load bcftools/1.15
+
+REF=/home/tensenl/DOGS/REF/Reference.fna
+BAMDIR=/home/tensenl/DOGS/BAM
+
+CHROM=$(sed -n "${SLURM_ARRAY_TASK_ID}p" \
+    "$BAMDIR/CHROMOSOME_ID.txt")
+
+echo "Running on: $SLURM_JOB_NODELIST"
+echo "Processing chromosome: $CHROM"
+echo "Started: $(date)"
+
+bcftools mpileup \
+    -a AD,DP,SP \
+    -Ou \
+    -f "$REF" \
+    -r "$CHROM" \
+    "$BAMDIR"/*.bam | \
+bcftools call \
+    -a GQ,GP \
+    -m \
+    -v \
+    -Ob \
+    -o "${CHROM}.bcf"
+
+bcftools index "${CHROM}.bcf"
+
+echo "Completed: $(date)"
+
+# Stick to autosomal chromosomes and remove sex chromosome
+
+rm CM082710.1*
+
+# merge autosomal chromosomes
+
+awk '$1 ~ /^CM/ && $1 != "CM082710.1" {
+    print $1".bcf"
+}' /home/tensenl/DOGS/REF/Reference.fna.fai > BCF_list.txt
+
+# filter
+
+#!/bin/bash
+#SBATCH -J FUNC_FILTER
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH --partition=batch
+#SBATCH --cpus-per-task=5
+#SBATCH --mem=16G
+#SBATCH -o %j.out
+#SBATCH -e %j.err
+#SBATCH -t 20:00:00
+#SBATCH --mail-type=END,FAIL
+
+# Load environment
+source $HOME/.bashrc
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate vep
+
+# Load environment
+module load vcftools/0.1.16 
+module load bcftools/1.15
+
+VCF_IN=Wilddogs_autosomes.vcf.gz
+VCF_OUT=Wilddogs_functional.vcf.gz
+
+MISS=0.8
+QUAL=20
+MIN_DEPTH=5
+MIN_GQ=20
+
+echo "Started: $(date)"
+
+vcftools --gzvcf "$VCF_IN" \
+    --max-missing "$MISS" \
+    --minQ "$QUAL" \
+    --min-meanDP "$MIN_MEAN_DEPTH" \
+    --max-meanDP "$MAX_MEAN_DEPTH" \
+    --minDP "$MIN_DEPTH" \
+    --minGQ "$MIN_GQ" \
+    --recode \
+    --recode-INFO-all \
+    --stdout | bgzip -@ 4 -c > "$VCF_OUT"
+
+bcftools index -t "$VCF_OUT"
+
+echo "Completed: $(date)"

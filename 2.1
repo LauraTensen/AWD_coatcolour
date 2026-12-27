@@ -1,0 +1,528 @@
+Methods chapter 2.1
+
+#--------- Interpack relatedness
+
+african_wild_dog_coat_colour.csv
+
+coat <- read.csv(
+  "african_wild_dog_coat_colour.csv",
+  stringsAsFactors = FALSE
+)
+
+library(dplyr)
+library(lme4)
+library(ggplot2)
+
+#------- Step 1. Prepare the dataset
+
+# Of those 443 records, 165 have missing pack identities. We need to preserve that distinction.
+
+# First, import the data and create unique site and pack identifiers
+
+coat <- coat %>%
+  mutate(
+    Site_ID = interaction(Country, Site, drop = TRUE),
+    Pack_ID = ifelse(
+      is.na(Pack) | trimws(Pack) == "",
+      NA_character_,
+      paste(Country, Site, Pack, sep = "_")
+    ),
+    Eco = factor(Eco),
+    Mopane = factor(Mopane)
+  )
+
+# Check sampling structure
+nrow(coat)
+n_distinct(coat$Site_ID)
+n_distinct(coat$Pack_ID, na.rm = TRUE)
+
+# Individuals per pack
+coat %>%
+  filter(!is.na(Pack_ID)) %>%
+  count(Site_ID, Pack_ID, sort = TRUE)
+
+#------- Step 2. Reproduce the original climate associations
+
+
+# Original-style individual-level model
+m1 <- lm(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane,
+  data = coat
+)
+
+summary(m1)
+
+#------- Step 3. Account for geographical sampling structure
+
+# First, include a random intercept for site, using all individuals.
+
+m2 <- lmer(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane +
+    (1 | Site_ID),
+  data = coat,
+  REML = FALSE
+)
+
+summary(m2)
+
+# Next, include pack identity. Because pack identity is missing for 165 individuals, we'll initially restrict this analysis to known packs.
+
+coat_known <- coat %>%
+  filter(!is.na(Pack_ID))
+
+# Fit both models on the SAME individuals
+m1_known <- lm(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane,
+  data = coat_known
+)
+
+m3 <- lmer(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane +
+    (1 | Site_ID) + (1 | Pack_ID),
+  data = coat_known,
+  REML = FALSE
+)
+
+summary(m3)
+VarCorr(m3)
+isSingular(m3)
+
+
+#------- Step 4. Repeat the analysis using site means
+
+
+site_data <- coat %>%
+  group_by(Site_ID) %>%
+  summarise(
+    Black = mean(Black),
+    Tan = mean(Tan),
+    White = mean(White),
+    MaxTemp = mean(MaxTemp),
+    Precipitation = mean(Precipitation),
+    Eco = factor(names(sort(table(Eco),
+                            decreasing = TRUE))[1]),
+    Mopane = factor(names(sort(table(Mopane),
+                               decreasing = TRUE))[1]),
+    n = n(),
+    .groups = "drop"
+  )
+
+site_data$Eco <- factor(site_data$Eco,
+                        levels = levels(coat$Eco))
+site_data$Mopane <- factor(site_data$Mopane,
+                           levels = levels(coat$Mopane))
+
+m4 <- lm(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane,
+  data = site_data
+)
+
+summary(m4)
+
+#------- Step 5. Fit M1, M2 and M3 using exactly the same 278 individuals.
+
+# Original model restricted to individuals with known packs
+m1_known <- lm(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane,
+  data = coat_known
+)
+
+# Site-level mixed model on the same individuals
+m2_known <- lmer(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane +
+    (1 | Site_ID),
+  data = coat_known,
+  REML = FALSE
+)
+
+# Pack-level model, same individuals
+m3_known <- lmer(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane +
+    (1 | Site_ID) + (1 | Pack_ID),
+  data = coat_known,
+  REML = FALSE
+)
+
+summary(m1_known)
+summary(m2_known)
+summary(m3_known)
+
+#------- Step 5. check how much temperature actually varies within each site:
+
+coat %>%
+  group_by(Site_ID) %>%
+  summarise(
+    n = n(),
+    Temp_min = min(MaxTemp, na.rm = TRUE),
+    Temp_max = max(MaxTemp, na.rm = TRUE),
+    Temp_range = Temp_max - Temp_min,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Temp_range)) %>%
+  print(n = Inf)
+
+# explicitly separate within-site and between-site temperature effects.
+
+# This is called a within-between model, sometimes referred to as a Mundlak decomposition.
+
+library(dplyr)
+library(lme4)
+
+coat_wb <- coat %>%
+  group_by(Site_ID) %>%
+  mutate(
+    Temp_site = mean(MaxTemp, na.rm = TRUE),
+    Temp_within = MaxTemp - Temp_site
+  ) %>%
+  ungroup()
+
+m_wb <- lmer(
+  Black ~ Temp_site + Temp_within +
+    Precipitation + Eco + Mopane +
+    (1 | Site_ID),
+  data = coat_wb,
+  REML = FALSE
+)
+
+summary(m_wb)
+
+#-------------------------------------- 
+#-------------------------------------- Chapter 2
+#-------------------------------------- Neutral population structure
+#-------------------------------------- 
+
+library(dplyr)
+
+# Step 1. Match the coat-colour sites to the Marsden populations
+
+site_lookup <- coat %>%
+  group_by(Country, Site, Site_ID) %>%
+  summarise(
+    n = n(),
+    Black = mean(Black, na.rm = TRUE),
+    MaxTemp = mean(MaxTemp, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(Country, Site)
+
+print(site_lookup, n = Inf)
+
+# create a genetic population grouping variable
+
+site_data <- site_data %>%
+  mutate(
+    Genetic_group = case_when(
+      as.character(Site_ID) == "Kenya.Laikipia" ~ "Laikipia",
+      as.character(Site_ID) == "Kenya.Mara" ~ "Serengeti_Mara",
+      as.character(Site_ID) == "Zimbabwe.Hwange" ~ "Hwange_Okavango",
+      as.character(Site_ID) == "Namibia.Okavango" ~ "Hwange_Okavango",
+      as.character(Site_ID) == "South Africa.Kruger" ~ "Kruger",
+      TRUE ~ NA_character_
+    )
+  )
+
+# inspect the number of sites per genetic group:
+
+site_data %>%
+  filter(!is.na(Genetic_group)) %>%
+  count(Genetic_group)
+
+# Step 3. Compare environmental models with and without genetic grouping
+
+genetic_data <- site_data %>%
+  filter(!is.na(Genetic_group)) %>%
+  mutate(Genetic_group = factor(Genetic_group))
+
+# Environmental model
+m_env <- lm(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane,
+  data = genetic_data
+)
+
+# Environmental model accounting for genetic grouping
+m_gen <- lm(
+  Black ~ MaxTemp + Precipitation + Eco + Mopane +
+    Genetic_group,
+  data = genetic_data
+)
+
+summary(m_env)
+summary(m_gen)
+
+# Then compare the temperature coefficients:
+
+library(broom)
+
+bind_rows(
+  tidy(m_env) %>%
+    filter(term == "MaxTemp") %>%
+    mutate(Model = "Environment only"),
+
+  tidy(m_gen) %>%
+    filter(term == "MaxTemp") %>%
+    mutate(Model = "Environment + genetic group")
+) %>%
+  select(Model, estimate, std.error, p.value)
+
+# step 4. Check whether genetic grouping and temperature are confounded
+
+library(ggplot2)
+
+ggplot(genetic_data,
+       aes(x = Genetic_group, y = MaxTemp)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.12, height = 0, size = 2) +
+  labs(
+    x = "Microsatellite population group",
+    y = "Maximum temperature (°C)"
+  ) +
+  theme_classic()
+
+
+#-------------------------------------- 
+#-------------------------------------- Plotting
+#-------------------------------------- 
+
+# Complete the within–between climate analysis
+
+library(tidyverse)
+library(lme4)
+library(broom)
+library(broom.mixed)
+library(patchwork)
+
+coat <- read.csv(
+  "african_wild_dog_coat_colour.csv",
+  stringsAsFactors = FALSE
+)
+
+coat <- coat %>%
+  mutate(
+    Site_ID = interaction(Country, Site, drop = TRUE),
+    Pack_ID = ifelse(
+      is.na(Pack) | trimws(Pack) == "",
+      NA_character_,
+      paste(Country, Site, Pack, sep = "_")
+    ),
+    Eco = factor(Eco),
+    Mopane = factor(Mopane)
+  )
+
+coat_known <- coat %>%
+  filter(!is.na(Pack_ID))
+
+----------
+
+coat_wb <- coat %>%
+  group_by(Site_ID) %>%
+  mutate(
+    Temp_site = mean(MaxTemp, na.rm = TRUE),
+    Temp_within = MaxTemp - Temp_site,
+    Precip_site = mean(Precipitation, na.rm = TRUE),
+    Precip_within = Precipitation - Precip_site
+  ) %>%
+  ungroup()
+
+# Temperature decomposition
+m_wb <- lmer(
+  Black ~ Temp_site + Temp_within +
+    Precipitation + Eco + Mopane +
+    (1 | Site_ID),
+  data = coat_wb,
+  REML = FALSE
+)
+
+# Precipitation decomposition
+m_wb_precip <- lmer(
+  Black ~ MaxTemp +
+    Precip_site + Precip_within +
+    Eco + Mopane +
+    (1 | Site_ID),
+  data = coat_wb,
+  REML = FALSE
+)
+
+summary(m_wb)
+summary(m_wb_precip)
+
+# Extract coefficients from all models
+
+models <- list(
+  "Individual-level LM" = m1,
+  "Site random-intercept LMM" = m2,
+  "Site-level LM" = m4,
+  "Known packs: LM" = m1_known,
+  "Known packs: site LMM" = m2_known,
+  "Known packs: site + pack LMM" = m3_known
+)
+
+extract_coefficients <- function(model, model_name) {
+
+  if (inherits(model, "merMod")) {
+    out <- broom.mixed::tidy(
+      model,
+      effects = "fixed"
+    )
+  } else {
+    out <- broom::tidy(model)
+  }
+
+  out %>%
+    mutate(
+      Model = model_name,
+      N = nobs(model),
+      Lower = estimate - 1.96 * std.error,
+      Upper = estimate + 1.96 * std.error
+    )
+}
+
+climate_results <- imap_dfr(
+  models,
+  extract_coefficients
+) %>%
+  filter(term %in% c("MaxTemp", "Precipitation")) %>%
+  mutate(
+    Predictor = recode(
+      term,
+      "MaxTemp" = "Temperature",
+      "Precipitation" = "Precipitation"
+    )
+  )
+
+# Add the within-site and between-site estimates
+
+wb_temp <- extract_coefficients(
+  m_wb, "Within-between model"
+) %>%
+  filter(term %in% c("Temp_site", "Temp_within")) %>%
+  mutate(
+    Predictor = "Temperature",
+    Model = recode(
+      term,
+      "Temp_site" = "Between-site effect",
+      "Temp_within" = "Within-site effect"
+    )
+  )
+
+wb_precip <- extract_coefficients(
+  m_wb_precip, "Within-between model"
+) %>%
+  filter(term %in% c("Precip_site", "Precip_within")) %>%
+  mutate(
+    Predictor = "Precipitation",
+    Model = recode(
+      term,
+      "Precip_site" = "Between-site effect",
+      "Precip_within" = "Within-site effect"
+    )
+  )
+
+climate_results <- bind_rows(
+  climate_results,
+  wb_temp,
+  wb_precip
+)
+
+# Check the resulting table:
+
+climate_results %>%
+  select(
+    Predictor, Model, N,
+    estimate, std.error, Lower, Upper
+  ) %>%
+  print(n = Inf)
+
+# Prepare the forest plot
+
+model_order <- c(
+  "Individual-level LM",
+  "Site random-intercept LMM",
+  "Site-level LM",
+  "Known packs: LM",
+  "Known packs: site LMM",
+  "Known packs: site + pack LMM",
+  "Between-site effect",
+  "Within-site effect"
+)
+
+climate_results <- climate_results %>%
+  mutate(
+    Model = factor(
+      Model,
+      levels = rev(model_order)
+    ),
+    Support = if_else(
+      Lower > 0 | Upper < 0,
+      "Excludes zero",
+      "Overlaps zero"
+    )
+  )
+
+# Create a reusable function so both plots have identical styling:
+
+make_forest <- function(predictor, axis_label) {
+
+  climate_results %>%
+    filter(Predictor == predictor) %>%
+
+    ggplot(aes(
+      x = estimate,
+      y = Model,
+      colour = Support
+    )) +
+
+    geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      colour = "grey50",
+      linewidth = 0.5
+    ) +
+
+    geom_errorbar(
+      aes(xmin = Lower, xmax = Upper),
+      orientation = "y",
+      width = 0.15,
+      linewidth = 0.7
+    ) +
+
+    geom_point(size = 2.8) +
+
+    scale_colour_manual(
+      values = c(
+        "Excludes zero" = "#40858D",
+        "Overlaps zero" = "#A5A9AD"
+      )
+    ) +
+
+    scale_y_discrete(drop = FALSE) +
+
+    labs(
+      title = predictor,
+      x = axis_label,
+      y = NULL
+    ) +
+
+    theme_classic(base_size = 11) +
+
+    theme(
+      legend.position = "none",
+      axis.line.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.text.y = element_text(
+        size = 9,
+        colour = "black"
+      ),
+      axis.text.x = element_text(
+        colour = "black"
+      ),
+      plot.title = element_text(
+        face = "bold",
+        size = 12
+      ),
+      plot.background = element_rect(
+        fill = "white",
+        colour = NA
+      )
+    )
+}
+

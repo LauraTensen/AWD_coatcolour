@@ -1,0 +1,138 @@
+################################
+# ------------------------------ whole-gene nucleotide diversity and differentiation 
+################################
+
+-----------------------
+
+# calculate nucleotide diversity
+
+conda create -n pixy \
+    -c conda-forge \
+    -c bioconda \
+    pixy -y
+
+conda activate pixy
+
+# Create a working directory:
+
+mkdir -p /home/tensenl/DOGS/PIXY
+
+cd /home/tensenl/DOGS/PIXY
+
+# rename and move old files
+VCF=Intergenic_allsites_sorted.vcf.gz
+
+bcftools reheader \
+    -s rename_samples.txt \
+    -o Wilddogs_allsites.vcf.gz \
+    "$VCF"
+
+bcftools index -t Wilddogs_allsites.vcf.gz
+
+mv Intergenic_allsites_sorted.vcf.gz* ~/DOGS/PHYLO
+
+VCF=Intergenic_colour.vcf.gz
+
+bcftools reheader \
+    -s rename_samples.txt \
+    -o Wilddogs_colour.vcf.gz \
+    "$VCF"
+
+mv Intergenic_colour.vcf.gz* ~/DOGS/PHYLO
+
+bcftools index -t Wilddogs_colour.vcf.gz
+
+-------------------------------
+
+cd /home/tensenl/DOGS/PIXY
+
+# Create the population assignment file
+
+awk 'BEGIN {
+    OFS="\t"
+    for(i=1;i<=10;i++) printf "FRM%02d\tLimpopo\n",i
+    for(i=1;i<=10;i++) printf "KRU%02d\tKruger\n",i
+    for(i=1;i<=10;i++) printf "MTP%02d\tMetapopulation\n",i
+    print "Kenya01","Kenya"
+    print "Kenya02","Kenya"
+    print "Zimbabwe","Hwange"
+}' > populations.txt
+
+# Check the all-sites VCFs
+for VCF in Wilddogs_allsites.vcf.gz Wilddogs_colour.vcf.gz
+do
+    echo "Checking $VCF"
+
+    bcftools view -h "$VCF" | grep '^##FORMAT'
+
+    bcftools view -H "$VCF" | head -n 3
+done
+
+#  For pixy 2.x, we can simply use:
+cut -f1-3 /home/tensenl/DOGS/REF/BED/random_1000.bed \
+    > random_windows.bed
+
+cut -f1-3 /home/tensenl/DOGS/REF/BED/candidate_genes.bed \
+    > colour_windows.bed
+
+# Take to R
+conda activate pixy
+
+pixy \
+    --stats pi dxy fst \
+    --vcf Wilddogs_colour_QC.vcf.gz \
+    --populations populations.txt \
+    --bed_file colour_windows.bed \
+    --fst_type hudson \
+    --n_cores 4 \
+    --output_folder /home/tensenl/DOGS/PIXY/results/ \
+    --output_prefix Colour
+
+pixy \
+    --stats pi dxy fst \
+    --vcf Wilddogs_allsites_QC.vcf.gz \
+    --populations populations.txt \
+    --bed_file random_windows.bed \
+    --fst_type hudson \
+    --n_cores 8 \
+    --output_folder /home/tensenl/DOGS/PIXY/results/ \
+    --output_prefix Random
+
+scp brain:/home/tensenl/DOGS/PIXY/results/*10kb*.txt \
+~/Wilddogs
+
+scp brain:/home/tensenl/DOGS/REF/BED/candidate_genes.bed \
+~/Wilddogs
+
+scp brain:/home/tensenl/DOGS/ROH/Heterozygote_QC.tsv \
+~/Wilddogs
+
+
+#-------------
+
+# Import all pixy results
+
+library(tidyverse)
+
+# Random intergenic loci
+random_fst <- read.delim("Random_fst.txt")
+random_dxy <- read.delim("Random_dxy.txt")
+random_pi  <- read.delim("Random_pi.txt")
+
+# Complete pigmentation genes
+colour_fst <- read.delim("Colour_fst.txt")
+colour_dxy <- read.delim("Colour_dxy.txt")
+colour_pi  <- read.delim("Colour_pi.txt")
+
+# Pigmentation genes in 10 kb windows
+colour10_fst <- read.delim("Colour_10kb_fst.txt")
+colour10_dxy <- read.delim("Colour_10kb_dxy.txt")
+colour10_pi  <- read.delim("Colour_10kb_pi.txt")
+
+
+genes <- read.delim(
+  "candidate_genes.bed",
+  header = FALSE
+)
+
+head(genes)

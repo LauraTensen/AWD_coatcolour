@@ -1,0 +1,476 @@
+#######################
+# --------------------- Genome-wide genetic divergence
+####################### 
+
+# Then select the four individuals. I have used illustrative sample names below; replace them with the actual VCF identifiers
+
+# Kenya02
+# Zimbabwe
+# FRM06
+# KRU01
+
+#rename
+bcftools reheader \
+    -s rename.txt \
+    -o Wilddogs_renamed.vcf.gz \
+    Wilddogs_functional.vcf.gz
+
+rm Wilddogs_functional.vcf.gz
+mv Wilddogs_renamed.vcf.gz Wilddogs_functional.vcf.gz
+mv Wilddogs_renamed.vcf.gz.tbi Wilddogs_functional.vcf.gz.tbi
+
+bcftools view \
+    -s Kenya2,Zimbabwe,/home/tensenl/DOGS/BAM/FRM09_sort.bam,/home/tensenl/DOGS/BAM/KRU01_sort.bam \
+    -m2 -M2 -v snps \
+    -Oz \
+    -o Four_wilddogs.SNPs.vcf.gz \
+    Wilddogs_functional.vcf.gz
+
+# Extract transversions:
+
+bcftools view \
+    -i '(REF="A" & ALT="C") |
+        (REF="C" & ALT="A") |
+        (REF="A" & ALT="T") |
+        (REF="T" & ALT="A") |
+        (REF="G" & ALT="C") |
+        (REF="C" & ALT="G") |
+        (REF="G" & ALT="T") |
+        (REF="T" & ALT="G")' \
+    -Oz \
+    -o Four_wilddogs.transversions.vcf.gz \
+    Four_wilddogs.SNPs.vcf.gz
+
+# Export the genotypes:
+
+bcftools query \
+    -f '%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n' \
+    Four_wilddogs.transversions.vcf.gz \
+    > Four_wilddogs.transversions.tsv
+
+bcftools query -l Four_wilddogs.transversions.vcf.gz \
+    > Four_wilddogs.samples.txt
+
+
+# This uses your existing genotype calls without introducing new DP, GQ or allele balance thresholds.
+
+scp brain:/home/tensenl/DOGS/BAM/Four_wilddogs.samples.txt \
+~/Wilddogs
+scp brain:/home/tensenl/DOGS/BAM/Four_wilddogs.transversions.tsv \
+~/Wilddogs
+
+# 4. Calculate pairwise differences in R
+
+library(tidyverse)
+
+samples <- readLines("Four_wilddogs.samples.txt")
+
+# load data
+v <- read.delim(
+    "Four_wilddogs.transversions.tsv",
+    header = FALSE,
+    stringsAsFactors = FALSE
+)
+
+names(v) <- c(
+    "CHROM", "POS", "REF", "ALT",
+    samples
+)
+
+head(v)
+
+# # Rename samples
+rename <- c(
+  "Kenya2" = "KEN02",
+  "Zimbabwe" = "ZIM",
+  "/home/tensenl/DOGS/BAM/FRM09_sort.bam" = "FRM09",
+  "/home/tensenl/DOGS/BAM/KRU01_sort.bam" = "KRU01"
+)
+
+samples <- unname(rename[samples])
+
+# Convert genotypes into alternative allele counts:
+
+gt_alt_count <- function(gt) {
+    case_when(
+        gt %in% c("0/0", "0|0") ~ 0,
+        gt %in% c("0/1", "1/0", "0|1", "1|0") ~ 1,
+        gt %in% c("1/1", "1|1") ~ 2,
+        TRUE ~ NA_real_
+    )
+}
+
+dosage <- v %>%
+    select(all_of(samples)) %>%
+    mutate(across(everything(), gt_alt_count))
+
+# Retain sites successfully genotyped in all four individuals and variable among them:
+
+dosage <- dosage[complete.cases(dosage), ]
+
+total_ALT <- rowSums(dosage)
+
+dosage <- dosage[
+    total_ALT > 0 &
+    total_ALT < 2 * length(samples),
+]
+
+nrow(dosage)
+
+# 477,364
+
+# Calculate the pairwise differences:
+
+pairs <- combn(samples, 2, simplify = FALSE)
+
+results <- map_dfr(pairs, function(pair) {
+
+    a <- dosage[[pair[1]]]
+    b <- dosage[[pair[2]]]
+
+    p <- a / 2
+    q <- b / 2
+
+    tibble(
+        Individual1 = pair[1],
+        Individual2 = pair[2],
+
+        Sites = length(a),
+
+        Different_genotypes = sum(a != b),
+
+        Opposite_homozygotes = sum(abs(a - b) == 2),
+
+        Percentage_different =
+            100 * mean(a != b),
+
+        Percentage_opposite =
+            100 * mean(abs(a - b) == 2),
+
+        Mean_allelic_difference =
+            mean(p * (1 - q) + q * (1 - p))
+    )
+})
+
+print(results, width = Inf)
+
+write.csv(
+    results,
+    "Wilddogs_pairwise_differentiation.csv",
+    row.names = FALSE
+)
+
+# Plot in R
+
+results <- results %>%
+    mutate(
+        Individual1 = factor(
+            Individual1, levels = samples
+        ),
+        Individual2 = factor(
+            Individual2, levels = rev(samples)
+        )
+    )
+
+p <- ggplot(
+    results,
+    aes(
+        x = Individual1,
+        y = Individual2,
+        fill = Percentage_different
+    )
+) +
+    geom_tile(colour = "white", linewidth = 1.2) +
+    geom_text(
+        aes(label = sprintf("%.2f%%",
+                            Percentage_different)),
+        size = 4
+    ) +
+    scale_fill_gradient(
+        low = "#E0EDF1",
+        high = "#327C99"
+    ) +
+    coord_fixed() +
+    labs(
+        x = NULL,
+        y = NULL,
+        fill = "Different\ngenotypes (%)"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.text.x = element_text(
+            angle = 45, hjust = 1
+        ),
+        legend.position = "right"
+    )
+
+p
+
+ggsave(
+    "Wilddogs_genomic_differentiation.jpeg",
+    plot = p,
+    width = 150,
+    height = 120,
+    units = "mm"
+)
+
+# Convert genotypes to allele dosages
+
+library(tidyverse)
+library(patchwork)
+
+# Read original sample names
+samples <- readLines("Four_wilddogs.samples.txt")
+
+# Rename samples while preserving their order
+rename <- c(
+  "Kenya2" = "KEN02",
+  "Zimbabwe" = "ZIM",
+  "/home/tensenl/DOGS/BAM/FRM09_sort.bam" = "FRM09",
+  "/home/tensenl/DOGS/BAM/KRU01_sort.bam" = "KRU01"
+)
+
+samples <- unname(rename[samples])
+
+stopifnot(length(samples) == 4, !anyNA(samples))
+
+print(samples)
+
+# Import genotype data
+
+geno_four <- read.delim(
+  "Four_wilddogs.transversions.tsv",
+  header = FALSE,
+  col.names = c("CHROM", "POS", "REF", "ALT", samples),
+  stringsAsFactors = FALSE
+)
+
+head(geno_four)
+dim(geno_four)
+
+# Convert genotypes to allele dosages
+
+gt_to_dosage <- function(x) {
+
+  x <- gsub("|", "/", x, fixed = TRUE)
+
+  case_when(
+    x == "0/0" ~ 0,
+    x %in% c("0/1", "1/0") ~ 1,
+    x == "1/1" ~ 2,
+    TRUE ~ NA_real_
+  )
+}
+
+dosage_four <- geno_four %>%
+  select(all_of(samples)) %>%
+  mutate(across(everything(), gt_to_dosage))
+
+head(dosage_four)
+
+lapply(dosage_four, table, useNA = "always")
+
+# Calculate the three pairwise genetic distances
+
+pairs <- combn(samples, 2, simplify = FALSE)
+
+results <- map_dfr(pairs, function(pair) {
+
+  x <- dosage_four[[pair[1]]]
+  y <- dosage_four[[pair[2]]]
+
+  valid <- !is.na(x) & !is.na(y)
+
+  difference <- abs(x[valid] - y[valid])
+
+  tibble(
+    Sample1 = pair[1],
+    Sample2 = pair[2],
+    N_sites = length(difference),
+
+    N_different = sum(difference > 0),
+    N_one_allele = sum(difference == 1),
+    N_opposite_hom = sum(difference == 2),
+
+    Genotype_discordance =
+      100 * mean(difference > 0),
+
+    Allele_distance =
+      100 * mean(difference / 2),
+
+    Opposite_homozygotes =
+      100 * mean(difference == 2)
+  )
+})
+
+print(results, width = Inf)
+
+# Save your results
+
+write.csv(
+  results,
+  "Four_wilddogs_pairwise_differences.csv",
+  row.names = FALSE
+)
+
+# only sites successfully genotyped in all four individuals.
+
+dosage_complete <- dosage_four %>%
+  drop_na()
+
+nrow(dosage_complete)
+
+# 6196743
+
+results_complete <- map_dfr(pairs, function(pair) {
+
+  x <- dosage_complete[[pair[1]]]
+  y <- dosage_complete[[pair[2]]]
+
+  difference <- abs(x - y)
+
+  tibble(
+    Sample1 = pair[1],
+    Sample2 = pair[2],
+    N_sites = length(difference),
+
+    N_different = sum(difference > 0),
+    N_one_allele = sum(difference == 1),
+    N_opposite_hom = sum(difference == 2),
+
+    Genotype_discordance =
+      100 * mean(difference > 0),
+
+    Allele_distance =
+      100 * mean(difference / 2),
+
+    Opposite_homozygotes =
+      100 * mean(difference == 2)
+  )
+})
+
+print(results_complete, width = Inf)
+
+# Plotting
+
+library(tidyverse)
+library(patchwork)
+
+plot_data <- results_complete %>%
+  pivot_longer(
+    cols = c(
+      Genotype_discordance,
+      Allele_distance,
+      Opposite_homozygotes
+    ),
+    names_to = "Statistic",
+    values_to = "Percentage"
+  ) %>%
+  mutate(
+    Sample1 = factor(
+      Sample1,
+      levels = c("KEN02", "ZIM", "FRM09")
+    ),
+    Sample2 = factor(
+      Sample2,
+      levels = c("KRU01", "FRM09", "ZIM")
+    )
+  )
+
+#  heatmap
+
+make_heatmap <- function(statistic, title, digits) {
+
+  plot_data %>%
+    filter(Statistic == statistic) %>%
+    ggplot(aes(
+      x = Sample1,
+      y = Sample2,
+      fill = Percentage
+    )) +
+    geom_tile(
+      colour = "white",
+      linewidth = 1
+    ) +
+    geom_text(
+      aes(
+        label = sprintf(
+          paste0("%.", digits, "f"),
+          Percentage
+        ),
+        colour = Percentage > 0.65 * max(Percentage)
+      ),
+      size = 3.5
+    ) +
+    scale_colour_manual(
+      values = c("FALSE" = "black", "TRUE" = "white"),
+      guide = "none"
+    ) +
+    scale_fill_gradient(
+      low = "#E8F1F5",
+      high = "#216782",
+      limits = c(0, NA),
+      name = "%"
+    ) +
+    guides(
+      fill = guide_colourbar(
+        barheight = unit(2.5, "cm"),
+        barwidth = unit(0.3, "cm")
+      )
+    ) +
+    coord_fixed() +
+    labs(
+      title = title,
+      x = NULL,
+      y = NULL
+    ) +
+    theme_classic(base_size = 11) +
+    theme(
+      axis.line = element_blank(),
+      axis.ticks = element_blank(),
+      axis.text = element_text(colour = "black"),
+      plot.title = element_text(
+        face = "bold",
+        size = 11,
+        hjust = 0
+      ),
+      legend.position = "right",
+      legend.text = element_text(size = 8),
+      legend.title = element_text(size = 9),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+
+# stack
+
+pA <- make_heatmap(
+  "Genotype_discordance",
+  "Genotype discordance", 2
+)
+
+pB <- make_heatmap(
+  "Allele_distance",
+  "Allele-sharing distance", 2
+)
+
+pC <- make_heatmap(
+  "Opposite_homozygotes",
+  "Opposite homozygotes", 3
+)
+
+combined_vertical <- pA / pB / pC
+
+combined_vertical
+
+# save
+
+ggsave(
+  "Wilddog_transversions_vertical.png",
+  combined_vertical,
+  width = 7.5,
+  height = 15,
+  units = "cm",
+  dpi = 600
+)

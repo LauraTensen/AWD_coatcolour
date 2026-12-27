@@ -1,0 +1,203 @@
+# ------------------- Coat colour genes
+
+mkdir COLOUR
+
+# genes.txt
+
+ASIP
+MITF
+MLPH
+PMEL
+MYO5a
+HPS6
+PHA
+MC1R
+TYR
+TYRP1
+SLC45A2
+CORIN
+
+# gff
+
+zcat -f Reference.gff.gz | grep -m 5 $'\tgene\t'
+
+zcat -f Reference.gff.gz | grep -m 5 $'\tCDS\t'
+
+# This version:
+1. Reads your 12 candidate genes from genes.txt.
+2. Finds all CDS features associated with each gene.
+3. Selects the transcript with the greatest cumulative CDS length.
+4. Exports the selected CDS features as GFF3 and BED.
+5. Exports whole-gene coordinates as a separate BED file for your nucleotide diversity and FST analyses.
+6. Creates a summary table.
+
+# Save as extract_candidate_genes.py:
+
+import gzip
+import os
+from collections import defaultdict
+
+GFF = "Reference.gff.gz"
+GENE_LIST = "genes.txt"
+OUTDIR = "candidate_genes"
+
+os.makedirs(OUTDIR, exist_ok=True)
+
+with open(GENE_LIST) as f:
+    genes = [line.strip() for line in f
+             if line.strip() and not line.startswith("#")]
+
+gene_lookup = {g.upper(): g for g in genes}
+gene_regions = defaultdict(list)
+cds_features = defaultdict(lambda: defaultdict(list))
+
+def attributes(s):
+    result = {}
+    for item in s.split(";"):
+        if "=" in item:
+            key, value = item.split("=", 1)
+            result[key] = value
+    return result
+
+with gzip.open(GFF, "rt") as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) != 9:
+            continue
+
+        chrom, source, feature, start, end, score, strand, phase, attr = fields
+        attrs = attributes(attr)
+        gene = attrs.get("gene", "").upper()
+
+        if gene not in gene_lookup:
+            continue
+
+        gene_name = gene_lookup[gene]
+
+        if feature == "gene":
+            gene_regions[gene_name].append(fields)
+
+        elif feature == "CDS":
+            for transcript in attrs.get("Parent", "").split(","):
+                if transcript:
+                    cds_features[gene_name][transcript].append(fields)
+
+summary = []
+
+with open(f"{OUTDIR}/candidate_genes.bed", "w") as gene_bed:
+    for gene in genes:
+        transcripts = cds_features.get(gene, {})
+
+        if not transcripts:
+            print(f"WARNING: No CDS found for {gene}")
+            continue
+
+        lengths = {
+            transcript: sum(int(x[4]) - int(x[3]) + 1
+                            for x in features)
+            for transcript, features in transcripts.items()
+        }
+
+        selected = max(lengths, key=lengths.get)
+        features = transcripts[selected]
+        features.sort(key=lambda x: int(x[3]))
+
+        cds_length = lengths[selected]
+
+        with open(f"{OUTDIR}/{gene}.gff", "w") as out:
+            out.write("##gff-version 3\n")
+            for x in features:
+                out.write("\t".join(x) + "\n")
+
+        with open(f"{OUTDIR}/{gene}.cds.bed", "w") as out:
+            for x in features:
+                out.write(
+                    f"{x[0]}\t{int(x[3])-1}\t{x[4]}"
+                    f"\t{gene}\t0\t{x[6]}\n"
+                )
+
+        regions = gene_regions.get(gene, [])
+        if len(regions) == 1:
+            r = regions[0]
+            gene_bed.write(
+                f"{r[0]}\t{int(r[3])-1}\t{r[4]}"
+                f"\t{gene}\t0\t{r[6]}\n"
+            )
+        else:
+            print(f"WARNING: {gene} has {len(regions)} gene records")
+
+        summary.append((
+            gene, selected, cds_length,
+            len(features), len(transcripts)
+        ))
+
+        print(f"{gene}: {selected}, CDS length={cds_length}")
+
+with open(f"{OUTDIR}/summary.tsv", "w") as out:
+    out.write("Gene\tTranscript\tCDS_length\tCDS_segments\tTranscripts\n")
+    for row in summary:
+        out.write("\t".join(map(str, row)) + "\n")
+
+# Run
+
+python extract_candidate_genes.py
+
+# ------------------------------ CDS bed for coding-region analyses 
+
+# 1. Combine all CDS regions into one BED file
+
+cat candidate_genes/*.cds.bed \
+    | sort -k1,1 -k2,2n \
+    > candidate_genes/all_CDS.bed
+
+# 2. Extract coding variants from your VCF
+
+bcftools view \
+    -R /home/tensenl/DOGS/REF/candidate_genes/all_CDS.bed \
+    -Oz \
+    -o /home/tensenl/DOGS/VCF/candidate_CDS.vcf.gz \
+    /home/tensenl/DOGS/VCF/Wilddogs_functional.vcf.gz
+
+bcftools index -t /home/tensenl/DOGS/VCF/candidate_CDS.vcf.gz
+
+# Important: bcftools view -R interprets BED files as zero-based, half-open coordinates when the filename ends in .bed, so your Python-generated coordinates are compatible.
+
+# 3. Count the coding variants
+bcftools view -H candidate_CDS.vcf.gz | wc -l
+
+# 379
+
+# To see the variants:
+
+bcftools query \
+    -f '%CHROM\t%POS\t%REF\t%ALT\n' \
+    candidate_CDS.vcf.gz
+
+# xtract variants for each candidate gene separately
+
+# Or automate this for all genes:
+
+BED_DIR="/home/tensenl/DOGS/REF/candidate_genes"
+OUT_DIR="/home/tensenl/DOGS/VCF/candidate_genes"
+VCF="/home/tensenl/DOGS/BAM/Wilddogs_functional.vcf.gz"
+
+mkdir -p "$OUT_DIR"
+
+for bed in "$BED_DIR"/*.cds.bed; do
+
+    gene=$(basename "$bed" .cds.bed)
+
+    echo "Extracting coding variants for $gene"
+
+    bcftools view \
+        -R "$bed" \
+        -Oz \
+        -o "$OUT_DIR/${gene}_CDS.vcf.gz" \
+        "$VCF" || exit 1
+
+    bcftools index -t "$OUT_DIR/${gene}_CDS.vcf.gz" || exit 1
+
+done
